@@ -367,6 +367,96 @@ TEST(lru_matches_reference_model) {
     CHECK_EQ(c.keys_mru_to_lru(), keys);
 }
 
+// bst 
+TEST(bst_remove_leaf_one_child_and_root) {
+    MemoryIndex t;
+    for (std::uint64_t id : {50, 30, 70, 20, 40, 60, 80, 75}) REQUIRE(t.insert(MemoryRecord{id, "x"}));
+    CHECK_EQ(t.size(), std::size_t{8});
+    CHECK(t.remove(20));                    // leaf
+    CHECK(t.remove(80));                    // one child (75)
+    CHECK(t.find(75) != nullptr);
+    CHECK(t.remove(50));                    // root with two children
+    CHECK(!t.remove(50));                   // already gone
+    CHECK(!t.remove(999));
+    std::vector<std::uint64_t> ids;
+    t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+    CHECK_EQ(ids, (std::vector<std::uint64_t>{30, 40, 60, 70, 75}));
+    CHECK_EQ(t.size(), std::size_t{5});
+    for (std::uint64_t id : {30, 40, 60, 70, 75}) CHECK(t.remove(id));   // empty it through the root
+    CHECK_EQ(t.size(), std::size_t{0});
+    CHECK_EQ(t.height(), std::size_t{0});
+    CHECK(t.insert(MemoryRecord{1, "again"}));
+}
+
+TEST(bst_successor_with_right_child_keeps_subtree) {
+    // Removing 10: successor is 12, which has a right child 13.
+    MemoryIndex t;
+    for (std::uint64_t id : {10, 5, 20, 12, 25, 13}) REQUIRE(t.insert(MemoryRecord{id, "x"}));
+    CHECK(t.remove(10));
+    for (std::uint64_t id : {5, 12, 13, 20, 25}) CHECK(t.find(id) != nullptr);
+    CHECK(t.find(10) == nullptr);
+    CHECK_EQ(t.size(), std::size_t{5});
+}
+
+TEST(bst_duplicate_rejected_and_height_by_hand) {
+    MemoryIndex t;
+    CHECK_EQ(t.height(), std::size_t{0});
+    REQUIRE(t.insert(MemoryRecord{2, "two"}));
+    CHECK_EQ(t.height(), std::size_t{1});
+    CHECK(!t.insert(MemoryRecord{2, "other"}));
+    CHECK_EQ(t.find(2)->text, std::string("two"));
+    CHECK_EQ(t.size(), std::size_t{1});
+    t.insert(MemoryRecord{1, "a"});
+    t.insert(MemoryRecord{3, "b"});
+    CHECK_EQ(t.height(), std::size_t{2});     // root 2 with children 1 and 3
+    t.insert(MemoryRecord{4, "c"});           // 3 -> 4 -> 5 becomes a right chain
+    t.insert(MemoryRecord{5, "d"});
+    CHECK_EQ(t.height(), std::size_t{4});
+}
+
+TEST(bst_sequential_vs_shuffled_height_and_random_ops) {
+    const std::uint64_t n = 1000;
+    MemoryIndex seq;
+    for (std::uint64_t i = 1; i <= n; ++i) seq.insert(MemoryRecord{i, "x"});
+    std::vector<std::uint64_t> ids(n);
+    for (std::uint64_t i = 0; i < n; ++i) ids[i] = i + 1;
+    std::mt19937 rng(2024);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    MemoryIndex shuf;
+    for (std::uint64_t id : ids) shuf.insert(MemoryRecord{id, "x"});
+    CHECK_EQ(seq.height(), std::size_t{1000});
+    CHECK(shuf.height() < 60);
+    std::printf("    [height] n=%llu sequential: %zu, shuffled: %zu\n",
+                static_cast<unsigned long long>(n), seq.height(), shuf.height());
+
+    // 5,000 sequential ids still work (find, remove, destructor).
+    MemoryIndex big;
+    for (std::uint64_t i = 1; i <= 5000; ++i) REQUIRE(big.insert(MemoryRecord{i, "x"}));
+    CHECK_EQ(big.height(), std::size_t{5000});
+    CHECK(big.find(5000) != nullptr);
+    CHECK(big.remove(1));
+    CHECK(big.remove(2500));
+    CHECK_EQ(big.size(), std::size_t{4998});
+
+    // Random inserts/removes checked against a plain vector model.
+    MemoryIndex t;
+    std::vector<bool> present(200, false);
+    for (int step = 0; step < 6000; ++step) {
+        std::uint64_t id = rng() % 200;
+        if (rng() % 2 == 0) {
+            CHECK_EQ(t.insert(MemoryRecord{id, "x"}), !present[id]);
+            present[id] = true;
+        } else {
+            CHECK_EQ(t.remove(id), static_cast<bool>(present[id]));
+            present[id] = false;
+        }
+    }
+    std::vector<std::uint64_t> want, got;
+    for (std::uint64_t i = 0; i < 200; ++i) if (present[i]) want.push_back(i);
+    t.for_each_in_order([&](const MemoryRecord& r) { got.push_back(r.id); });
+    CHECK_EQ(got, want);
+    CHECK_EQ(t.size(), want.size());
+}
 
 
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
