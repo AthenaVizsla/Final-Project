@@ -458,5 +458,45 @@ TEST(bst_sequential_vs_shuffled_height_and_random_ops) {
     CHECK_EQ(t.size(), want.size());
 }
 
+// context
+TEST(ctx_pinned_system_recent_survive_and_over_budget) {
+    std::vector<ContextItem> items{
+        {Role::System, 10, false},     // 0
+        {Role::Tool, 10, true},        // 1 pinned
+        {Role::Tool, 10, false},       // 2 droppable
+        {Role::User, 10, false},       // 3 droppable
+        {Role::Assistant, 10, false}}; // 4 recent
+    ContextPlan p = select_context(items, 20, 1);
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{0, 1, 4}));
+    CHECK_EQ(p.total_tokens, std::size_t{30});
+    CHECK(p.over_budget);              // protected items alone exceed 20
+
+    ContextPlan all = select_context(items, 1000, 1);
+    CHECK_EQ(all.keep, (std::vector<std::size_t>{0, 1, 2, 3, 4}));
+    CHECK(!all.over_budget);
+
+    ContextPlan huge_recent = select_context(items, 10, 99);   // keep_recent > size
+    CHECK_EQ(huge_recent.keep.size(), std::size_t{5});
+    CHECK(huge_recent.over_budget);
+
+    CHECK(select_context({}, 0, 4).keep.empty());
+}
+
+TEST(ctx_drop_order_tool_then_assistant_then_user_oldest_first) {
+    std::vector<ContextItem> items{
+        {Role::User, 10, false},       // 0
+        {Role::Assistant, 10, false},  // 1
+        {Role::Tool, 10, false},       // 2
+        {Role::User, 10, false},       // 3
+        {Role::Tool, 10, false},       // 4
+        {Role::Assistant, 10, false}}; // 5 recent
+    // Total 60. Budget 30 -> drop 3 items: tool 2, tool 4, assistant 1.
+    ContextPlan p = select_context(items, 30, 1);
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{0, 3, 5}));
+    // Budget 20 -> also drops user 0.
+    p = select_context(items, 20, 1);
+    CHECK_EQ(p.keep, (std::vector<std::size_t>{3, 5}));
+    CHECK(!p.over_budget);
+}
 
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }

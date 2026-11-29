@@ -167,6 +167,7 @@ private:
         if (head_ != nullptr){
             head_->prev = n;
         }
+        head_ = n;
         if (tail_ == nullptr){
             tail_ = n;
         }

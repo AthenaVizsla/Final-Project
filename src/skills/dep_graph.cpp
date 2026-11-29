@@ -2,71 +2,122 @@
 
 #include "skills/dep_graph.h"
 
+#include <algorithm>
+#include <utility>
+
 bool DepGraph::add_node(const std::string& name) {
-    // TODO
-    (void)name;
-    return false;
+    return requires_.emplace(name, std::vector<std::string>{}).second;
 }
 
 bool DepGraph::add_edge(const std::string& from, const std::string& to) {
-    // TODO
-    (void)from;
-    (void)to;
-    return false;
+    auto it = requires_.find(from);
+    if (it == requires_.end()){
+        return false; 
+    }                  
+    std::vector<std::string>& reqs = it->second;
+    if (std::find(reqs.begin(), reqs.end(), to) != reqs.end()){
+        return false;  
+    } 
+    reqs.push_back(to);
+    required_by_[to].push_back(from);
+    return true;
 }
 
 bool DepGraph::has_node(const std::string& name) const {
-    // TODO
-    (void)name;
-    return false;
+    return requires_.find(name) != requires_.end();
 }
 
 std::size_t DepGraph::node_count() const noexcept {
-    // TODO
-    return 0;
+   return requires_.size();
 }
 
 const std::vector<std::string>& DepGraph::requirements(const std::string& name) const {
-    // TODO: return the stored list; for an unknown name return a reference
-    // to an empty vector that outlives the call (e.g. a function-local
-    // static const).
-    (void)name;
     static const std::vector<std::string> kNone;
-    return kNone;
+    auto it = requires_.find(name);
+    return it == requires_.end() ? kNone : it->second;
 }
 
 bool DepGraph::order_from(const std::string& root, std::vector<std::string>* out,
                           std::string* error) const {
-    // TODO: DFS with three colors (white / gray = on the current path /
-    // black = finished). Spec §6.2 gives the exact error strings, and
-    // Appendix D traces the diamond.
-    // Clues:
-    //  * Keep a vector<string> path of the gray nodes: push_back when a node
-    //    turns gray, pop_back when it turns black. When an edge reaches a
-    //    gray node x, the cycle is the part of path from x to the end, then
-    //    x again. Check yourself with a>b, a>c, c>a: the answer is
-    //    "cycle: a -> c -> a" (b is already finished and must not appear).
-    //  * Append a node to *out when it turns BLACK (after its requirements),
-    //    never when it turns gray.
-    //  * Order of checks for each edge: missing node, then gray (cycle),
-    //    then white (visit). Black: skip, that is not a cycle.
-    //  * Separators are exactly " -> " (space, dash, greater-than, space).
-    (void)root;
-    (void)out;
-    *error = "not implemented";
-    return false;
+        if (!has_node(root)){
+        *error = "unknown: " + root;
+        return false;
+    }
+
+    enum { kGray = 1, kBlack = 2 };
+    std::unordered_map<std::string, int> color;
+
+    std::vector<std::string> path;
+    std::vector<std::size_t> next_edge;
+    std::vector<std::string> order;
+
+    path.push_back(root);
+    next_edge.push_back(0);
+    color[root] = kGray;
+
+    while (!path.empty()){
+        const std::string& node = path.back();
+        const std::vector<std::string>& reqs = requires_.find(node)->second;
+        std::size_t i = next_edge.back();
+
+        if (i == reqs.size()){                    
+            color[node] = kBlack;
+            order.push_back(node);                  
+            path.pop_back();
+            next_edge.pop_back();
+            continue;
+        }
+
+        ++next_edge.back();
+        const std::string& x = reqs[i];            
+
+        if (!has_node(x)){                         
+            *error = "missing: " + x + " (required by " + node + ")";
+            return false;
+        }
+        auto c = color.find(x);
+        int  state = (c == color.end()) ? 0 : c->second;
+        if (state == kGray){                      
+            std::size_t start = 0;
+            while (path[start] != x) ++start;
+            std::string msg = "cycle: ";
+            for (std::size_t j = start; j < path.size(); ++j) msg += path[j] + " -> ";
+            msg += x;
+            *error = msg;
+            return false;
+        }
+        if (state == 0){                           
+            std::string next = x;                   
+            color[next] = kGray;
+            path.push_back(std::move(next));
+            next_edge.push_back(0);
+        }
+    }
+
+    *out = std::move(order);
+    return true;
 }
 
 std::vector<std::string> DepGraph::dependents(const std::string& name) const {
-    // TODO: BFS over the reversed edges.
-    // Clues:
-    //  * Mark `name` itself as seen before you start, so a cycle can't add
-    //    it to the result.
-    //  * The order is by (distance, name). Easiest: sort each BFS level
-    //    alphabetically before appending it. Sorting the whole result by
-    //    name alone loses the nearest-first order.
-    //  * std::queue<std::pair<std::string, int>> (node, distance) works, or
-    //    process one level (a vector) at a time.
-    (void)name;
-    return {};
+        std::vector<std::string> result;
+    std::unordered_map<std::string, bool> seen;
+    seen[name] = true;                              
+
+    std::vector<std::string> level{name};
+    while (!level.empty()){
+        std::vector<std::string> next;
+        for (const std::string& n : level){
+            auto it = required_by_.find(n);
+            if (it == required_by_.end()) continue;
+            for (const std::string& parent : it->second){
+                if (seen.emplace(parent, true).second){
+                    next.push_back(parent);
+                } 
+            }
+        }
+        std::sort(next.begin(), next.end());        
+        result.insert(result.end(), next.begin(), next.end());
+        level = std::move(next);
+    }
+    return result;
 }
