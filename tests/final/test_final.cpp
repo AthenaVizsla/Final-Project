@@ -498,5 +498,227 @@ TEST(ctx_drop_order_tool_then_assistant_then_user_oldest_first) {
     CHECK_EQ(p.keep, (std::vector<std::size_t>{3, 5}));
     CHECK(!p.over_budget);
 }
+// policy
+namespace {
+CommandRequest make_req(const std::string& prog, std::vector<std::string> args = {}) {
+    CommandRequest r;
+    r.program = prog;
+    r.args = std::move(args);
+    return r;
+}
+}  // namespace
+
+TEST(pol_allowlist_exact_match_only) {
+    AllowlistPolicy p({"ls", "cat"});
+    Decision a = p.evaluate(make_req("ls", {"-l"}));
+    CHECK(a.kind == Decision::Kind::Allow);
+    CHECK_EQ(a.policy, std::string("allowlist"));
+    CHECK(!a.reason.empty());
+    Decision d = p.evaluate(make_req("rm"));
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("allowlist"));
+    CHECK(!d.reason.empty());
+    CHECK(p.evaluate(make_req("lsx")).kind == Decision::Kind::Deny);      // not a prefix match
+    CHECK(p.evaluate(make_req("LS")).kind == Decision::Kind::Deny);       // case-sensitive
+    CHECK(p.evaluate(make_req("")).kind == Decision::Kind::Deny);
+    CHECK(AllowlistPolicy({}).evaluate(make_req("ls")).kind == Decision::Kind::Deny);
+}
+
+TEST(pol_patterns_substring_and_empty_pattern) {
+    ArgumentPatternPolicy p({";", "rm -rf", ""});            // "" must be ignored
+    CHECK(p.evaluate(make_req("cat", {"a;", "rm", "b"})).kind == Decision::Kind::Deny);
+    Decision d = p.evaluate(make_req("rm", {"-rf", "/"}));    // spans program and args
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("patterns"));
+    CHECK(!d.reason.empty());
+    Decision a = p.evaluate(make_req("ls", {"-l", "src"}));
+    CHECK(a.kind == Decision::Kind::Allow);
+    CHECK_EQ(a.policy, std::string("patterns"));
+    CHECK(ArgumentPatternPolicy({}).evaluate(make_req("anything")).kind == Decision::Kind::Allow);
+    // The start of the line is index 0: it must still be found.
+    CHECK(ArgumentPatternPolicy({"sudo"}).evaluate(make_req("sudo", {"ls"})).kind == Decision::Kind::Deny);
+}
+
+TEST(pol_confirm_asks_only_for_listed) {
+    ConfirmPolicy p({"git", "make"});
+    Decision a = p.evaluate(make_req("git", {"status"}));
+    CHECK(a.kind == Decision::Kind::Ask);
+    CHECK_EQ(a.policy, std::string("confirm"));
+    CHECK(!a.reason.empty());
+    CHECK(p.evaluate(make_req("make")).kind == Decision::Kind::Ask);
+    Decision o = p.evaluate(make_req("ls"));
+    CHECK(o.kind == Decision::Kind::Allow);
+    CHECK(!o.reason.empty());
+}
+
+TEST(pol_rate_limit_zero_denies_and_does_not_record_denials) {
+    ManualClock clock(0);
+    RateLimitPolicy zero(0, 10.0, clock);
+    for (int i = 0; i < 3; ++i) {
+        Decision d = zero.evaluate(make_req("ls"));
+        CHECK(d.kind == Decision::Kind::Deny);
+        CHECK_EQ(d.policy, std::string("ratelimit"));
+    }
+    CHECK_EQ(zero.tracked(), std::size_t{0});
+
+    // Denied requests are NOT recorded: they must not extend the block.
+    RateLimitPolicy p(1, 10.0, clock);
+    CHECK(p.evaluate(make_req("ls")).kind == Decision::Kind::Allow);    // t = 0
+    clock.advance(5);
+    CHECK(p.evaluate(make_req("ls")).kind == Decision::Kind::Deny);     // t = 5 (not recorded)
+    clock.advance(5);
+    CHECK(p.evaluate(make_req("ls")).kind == Decision::Kind::Allow);   // t = 10: 0 left, 5 never counted
+    CHECK_EQ(p.tracked(), std::size_t{1});
+}
+
+TEST(pol_rate_limit_just_inside_window_and_bounded_memory) {
+    ManualClock clock(100);
+    RateLimitPolicy p(2, 10.0, clock);
+    CHECK(p.evaluate(make_req("ls")).kind == Decision::Kind::Allow);   // t = 100
+    clock.advance(9);
+    CHECK(p.evaluate(make_req("ls")).kind == Decision::Kind::Allow);   // t = 109
+    clock.advance(0);
+    CHECK(p.evaluate(make_req("ls")).kind == Decision::Kind::Deny);    // t = 109: 100 is 9 s old, inside
+
+    // Memory stays O(max) over a long run of requests.
+    ManualClock c2(0);
+    RateLimitPolicy q(3, 5.0, c2);
+    std::size_t peak = 0;
+    for (int i = 0; i < 10000; ++i) {
+        q.evaluate(make_req("ls"));
+        c2.advance(1);
+        peak = std::max(peak, q.tracked());
+    }
+    CHECK(peak <= 3u);
+}
+
+TEST(pol_chain_empty_and_null_child) {
+    PolicyChain chain;
+    Decision d = chain.evaluate(make_req("ls"));
+    CHECK(d.kind == Decision::Kind::Deny);                 // deny by default
+    CHECK_EQ(d.policy, std::string("chain"));
+    CHECK(!d.reason.empty());
+    CHECK(!chain.add(nullptr));
+    CHECK_EQ(chain.size(), std::size_t{0});
+    CHECK(chain.add(std::make_unique<FixedPolicy>(Decision::Kind::Allow, "ok")));
+    CHECK_EQ(chain.size(), std::size_t{1});
+    Decision a = chain.evaluate(make_req("ls"));
+    CHECK(a.kind == Decision::Kind::Allow);
+    CHECK_EQ(a.policy, std::string("chain"));              // all-Allow result names the chain
+    CHECK(!a.reason.empty());
+}
+
+TEST(pol_chain_short_circuits_on_deny) {
+    auto first  = std::make_unique<FixedPolicy>(Decision::Kind::Allow, "first");
+    auto deny   = std::make_unique<FixedPolicy>(Decision::Kind::Deny, "deny");
+    auto after  = std::make_unique<FixedPolicy>(Decision::Kind::Allow, "after");
+    auto asker  = std::make_unique<FixedPolicy>(Decision::Kind::Ask, "asker");
+    FixedPolicy* pf = first.get();
+    FixedPolicy* pd = deny.get();
+    FixedPolicy* pa = after.get();
+    FixedPolicy* pk = asker.get();
+    PolicyChain chain;
+    chain.add(std::move(first));
+    chain.add(std::move(deny));
+    chain.add(std::move(after));
+    chain.add(std::move(asker));
+    Decision d = chain.evaluate(make_req("ls"));
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("deny"));
+    CHECK_EQ(pf->calls, 1);
+    CHECK_EQ(pd->calls, 1);
+    CHECK_EQ(pa->calls, 0);                                // never evaluated
+    CHECK_EQ(pk->calls, 0);
+}
+
+TEST(pol_chain_deny_after_ask_still_wins) {
+    PolicyChain chain;
+    chain.add(std::make_unique<FixedPolicy>(Decision::Kind::Ask, "ask"));
+    chain.add(std::make_unique<FixedPolicy>(Decision::Kind::Deny, "deny"));
+    Decision d = chain.evaluate(make_req("ls"));
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("deny"));
+}
+
+TEST(pol_chain_all_27_combinations) {
+    const Decision::Kind kinds[3] = {Decision::Kind::Allow, Decision::Kind::Ask, Decision::Kind::Deny};
+    const char* names[3] = {"p0", "p1", "p2"};
+    for (int a = 0; a < 3; ++a)
+        for (int b = 0; b < 3; ++b)
+            for (int c = 0; c < 3; ++c) {
+                const int pick[3] = {a, b, c};
+                PolicyChain chain;
+                for (int i = 0; i < 3; ++i)
+                    chain.add(std::make_unique<FixedPolicy>(kinds[pick[i]], names[i]));
+                Decision d = chain.evaluate(make_req("ls"));
+
+                // Expected: first Deny; else first Ask; else Allow from the chain.
+                int deny_at = -1, ask_at = -1;
+                for (int i = 0; i < 3; ++i) {
+                    if (kinds[pick[i]] == Decision::Kind::Deny && deny_at < 0) deny_at = i;
+                    if (kinds[pick[i]] == Decision::Kind::Ask && ask_at < 0) ask_at = i;
+                }
+                if (deny_at >= 0) {
+                    CHECK(d.kind == Decision::Kind::Deny);
+                    CHECK_EQ(d.policy, std::string(names[deny_at]));
+                } else if (ask_at >= 0) {
+                    CHECK(d.kind == Decision::Kind::Ask);
+                    CHECK_EQ(d.policy, std::string(names[ask_at]));
+                } else {
+                    CHECK(d.kind == Decision::Kind::Allow);
+                    CHECK_EQ(d.policy, std::string("chain"));
+                }
+                CHECK(!d.reason.empty());
+            }
+}
+
+TEST(pol_nested_chain_keeps_leaf_policy_name) {
+    auto inner = std::make_unique<PolicyChain>();
+    inner->add(std::make_unique<AllowlistPolicy>(std::vector<std::string>{"ls"}));
+    PolicyChain outer;
+    outer.add(std::make_unique<FixedPolicy>(Decision::Kind::Allow, "ok"));
+    outer.add(std::move(inner));
+    CHECK(outer.evaluate(make_req("ls")).kind == Decision::Kind::Allow);
+    Decision d = outer.evaluate(make_req("rm"));
+    CHECK(d.kind == Decision::Kind::Deny);
+    CHECK_EQ(d.policy, std::string("allowlist"));          // leaf, not "chain"
+
+    // An Ask from a nested chain also propagates unchanged.
+    auto in2 = std::make_unique<PolicyChain>();
+    in2->add(std::make_unique<ConfirmPolicy>(std::vector<std::string>{"git"}));
+    PolicyChain o2;
+    o2.add(std::move(in2));
+    Decision k = o2.evaluate(make_req("git", {"status"}));
+    CHECK(k.kind == Decision::Kind::Ask);
+    CHECK_EQ(k.policy, std::string("confirm"));
+}
+
+TEST(pol_default_chain_end_to_end_decisions) {
+    // Same chain main.cpp builds (spec §5.4): patterns, allowlist, confirm, ratelimit.
+    ManualClock clock(0);
+    PolicyChain chain;
+    chain.add(std::make_unique<ArgumentPatternPolicy>(std::vector<std::string>{";", "|", "&", "`", "$(", ">", "<", "rm -rf", "sudo"}));
+    chain.add(std::make_unique<AllowlistPolicy>(std::vector<std::string>{"ls", "cat", "echo", "grep", "wc", "head", "tail", "git", "make", "g++", "python3"}));
+    chain.add(std::make_unique<ConfirmPolicy>(std::vector<std::string>{"git", "make", "g++", "python3"}));
+    auto rate = std::make_unique<RateLimitPolicy>(5, 60.0, clock);
+    RateLimitPolicy* rp = rate.get();
+    chain.add(std::move(rate));
+
+    CHECK(chain.evaluate(make_req("ls")).kind == Decision::Kind::Allow);
+    Decision g = chain.evaluate(make_req("git", {"status"}));
+    CHECK(g.kind == Decision::Kind::Ask);                  // Ask still uses a rate slot
+    CHECK_EQ(rp->tracked(), std::size_t{2});
+
+    Decision bad = chain.evaluate(make_req("cat", {"a;", "rm", "b"}));
+    CHECK(bad.kind == Decision::Kind::Deny);
+    CHECK_EQ(bad.policy, std::string("patterns"));
+    CHECK(chain.evaluate(make_req("curl", {"example.com"})).policy == "allowlist");
+    CHECK_EQ(rp->tracked(), std::size_t{2});               // denied early: no slot used
+
+    for (int i = 0; i < 3; ++i) chain.evaluate(make_req("ls"));   // fills the 5 slots
+    Decision limited = chain.evaluate(make_req("ls"));
+    CHECK(limited.kind == Decision::Kind::Deny);
+    CHECK_EQ(limited.policy, std::string("ratelimit"));
+}
 
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
