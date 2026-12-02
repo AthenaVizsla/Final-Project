@@ -720,5 +720,213 @@ TEST(pol_default_chain_end_to_end_decisions) {
     CHECK(limited.kind == Decision::Kind::Deny);
     CHECK_EQ(limited.policy, std::string("ratelimit"));
 }
+// skills
 
+namespace {
+// Builds a graph from edges like {"a","b"} (a requires b). Every "from" is a
+// node; "to" names are added as nodes only if listed in `extra_nodes`.
+DepGraph make_graph(const std::vector<std::string>& nodes,
+                    const std::vector<std::pair<std::string, std::string>>& edges) {
+    DepGraph g;
+    for (const std::string& n : nodes) g.add_node(n);
+    for (const auto& e : edges) g.add_edge(e.first, e.second);
+    return g;
+}
+}  // namespace
+
+TEST(graph_chain_order_and_basic_api) {
+    DepGraph g = make_graph({"a", "b", "c"}, {{"a", "b"}, {"b", "c"}});
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"c", "b", "a"}));
+    REQUIRE(g.order_from("b", &order, &error));            // only what b needs
+    CHECK_EQ(order, (std::vector<std::string>{"c", "b"}));
+    REQUIRE(g.order_from("c", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"c"}));
+
+    CHECK(!g.add_node("a"));                               // duplicate node
+    CHECK(!g.add_edge("a", "b"));                          // duplicate edge
+    CHECK(!g.add_edge("zzz", "a"));                        // unknown `from`
+    CHECK(g.add_edge("c", "ghost"));                       // `to` need not exist yet
+    CHECK_EQ(g.node_count(), std::size_t{3});
+    CHECK(g.has_node("a"));
+    CHECK(!g.has_node("ghost"));
+    CHECK_EQ(g.requirements("a"), (std::vector<std::string>{"b"}));
+    CHECK(g.requirements("nope").empty());
+}
+
+TEST(graph_diamond_each_skill_exactly_once) {
+    DepGraph g = make_graph({"a", "b", "c", "d"}, {{"a", "b"}, {"a", "c"}, {"b", "d"}, {"c", "d"}});
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"d", "b", "c", "a"}));
+    CHECK_EQ(order.size(), std::size_t{4});
+}
+
+TEST(graph_edge_order_decides_visit_order) {
+    DepGraph g = make_graph({"a", "x", "y"}, {{"a", "y"}, {"a", "x"}});
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("a", &order, &error));
+    CHECK_EQ(order, (std::vector<std::string>{"y", "x", "a"}));
+}
+
+TEST(graph_cycle_messages_exact) {
+    std::vector<std::string> order;
+    std::string error;
+
+    DepGraph self = make_graph({"a"}, {{"a", "a"}});
+    CHECK(!self.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> a"));
+
+    DepGraph three = make_graph({"a", "b", "c"}, {{"a", "b"}, {"b", "c"}, {"c", "a"}});
+    CHECK(!three.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> b -> c -> a"));
+
+    // The cycle does not include the root: only the path from the repeated node.
+    DepGraph tail = make_graph({"a", "b", "c"}, {{"a", "b"}, {"b", "c"}, {"c", "b"}});
+    CHECK(!tail.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: b -> c -> b"));
+
+    // A finished sibling (b) must not appear in the reported cycle.
+    DepGraph sib = make_graph({"a", "b", "c"}, {{"a", "b"}, {"a", "c"}, {"c", "a"}});
+    CHECK(!sib.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("cycle: a -> c -> a"));
+}
+
+TEST(graph_missing_and_unknown_messages) {
+    std::vector<std::string> order;
+    std::string error;
+    DepGraph g = make_graph({"a", "b"}, {{"a", "b"}, {"b", "gone"}});
+    CHECK(!g.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("missing: gone (required by b)"));
+    CHECK(!g.order_from("nope", &order, &error));
+    CHECK_EQ(error, std::string("unknown: nope"));
+
+    // First problem met wins: here b's missing requirement comes before c's cycle.
+    DepGraph two = make_graph({"a", "b", "c"}, {{"a", "b"}, {"a", "c"}, {"b", "gone"}, {"c", "c"}});
+    CHECK(!two.order_from("a", &order, &error));
+    CHECK_EQ(error, std::string("missing: gone (required by b)"));
+}
+
+TEST(graph_dependents_distance_then_name) {
+    // d is required by b and c; b and c by a; e requires a (distance 3 from d).
+    DepGraph g = make_graph({"a", "b", "c", "d", "e", "z"},
+                            {{"a", "b"}, {"a", "c"}, {"b", "d"}, {"c", "d"}, {"e", "a"}});
+    CHECK_EQ(g.dependents("d"), (std::vector<std::string>{"b", "c", "a", "e"}));
+    CHECK_EQ(g.dependents("b"), (std::vector<std::string>{"a", "e"}));
+    CHECK(g.dependents("e").empty());
+    CHECK(g.dependents("z").empty());
+    CHECK(g.dependents("nobody").empty());
+
+    // Alphabetical inside a level, nearest level first (m1 is far, a9 is near).
+    DepGraph h = make_graph({"t", "m1", "a9", "b1", "x"}, {{"b1", "t"}, {"a9", "t"}, {"m1", "b1"}, {"x", "m1"}});
+    CHECK_EQ(h.dependents("t"), (std::vector<std::string>{"a9", "b1", "m1", "x"}));
+}
+
+TEST(graph_dependents_missing_node_and_cycles_terminate) {
+    DepGraph g = make_graph({"a", "b"}, {{"a", "gone"}, {"b", "a"}});
+    CHECK_EQ(g.dependents("gone"), (std::vector<std::string>{"a", "b"}));   // `gone` is not a node
+
+    DepGraph cyc = make_graph({"a", "b", "c"}, {{"a", "b"}, {"b", "c"}, {"c", "a"}});
+    CHECK_EQ(cyc.dependents("a"), (std::vector<std::string>{"c", "b"}));    // never lists `a` itself
+}
+
+TEST(graph_long_chain_does_not_overflow_stack) {
+    const int n = 50000;
+    DepGraph g;
+    for (int i = 0; i < n; ++i) g.add_node("s" + std::to_string(i));
+    for (int i = 0; i + 1 < n; ++i) g.add_edge("s" + std::to_string(i), "s" + std::to_string(i + 1));
+    std::vector<std::string> order;
+    std::string error;
+    REQUIRE(g.order_from("s0", &order, &error));
+    CHECK_EQ(order.size(), static_cast<std::size_t>(n));
+    CHECK_EQ(order.front(), std::string("s" + std::to_string(n - 1)));
+    CHECK_EQ(order.back(), std::string("s0"));
+    CHECK_EQ(g.dependents("s" + std::to_string(n - 1)).size(), static_cast<std::size_t>(n - 1));
+}
+
+TEST(index_postings_once_per_document) {
+    SkillIndex ix;
+    ix.add(0, "table table TABLE report");
+    ix.add(1, "Table, and: Report!");
+    REQUIRE(ix.postings("table") != nullptr);
+    CHECK_EQ(*ix.postings("table"), (std::vector<std::size_t>{0, 1}));
+    CHECK_EQ(*ix.postings("report"), (std::vector<std::size_t>{0, 1}));
+    CHECK(ix.postings("missing") == nullptr);
+    CHECK(ix.postings("Table") == nullptr);                // keys are lowercase
+    CHECK_EQ(ix.word_count(), std::size_t{3});             // table, report, and
+}
+
+TEST(index_search_edge_cases_and_k) {
+    SkillIndex ix;
+    ix.add(0, "alpha beta");
+    ix.add(1, "beta gamma");
+    ix.add(2, "alpha beta gamma");
+    CHECK(ix.search("", 5).empty());
+    CHECK(ix.search("   ", 5).empty());
+    CHECK(ix.search("zzz qqq", 5).empty());
+    CHECK(ix.search("alpha", 0).empty());                  // k == 0
+    CHECK_EQ(ix.search("alpha beta gamma", 2), (std::vector<std::size_t>{2, 0}));
+    CHECK_EQ(ix.search("alpha beta gamma", 99), (std::vector<std::size_t>{2, 0, 1}));
+    // A repeated query word counts once: "alpha alpha beta" = 2 words, not 3.
+    CHECK_EQ(ix.search("alpha alpha beta", 9), (std::vector<std::size_t>{0, 2, 1}));
+    CHECK_EQ(ix.search("ALPHA", 9), (std::vector<std::size_t>{0, 2}));
+    CHECK(SkillIndex().search("anything", 3).empty());
+}
+
+TEST(index_ties_smaller_doc_id_first_and_matches_linear) {
+    std::mt19937 rng(31337);
+    const char* vocab[] = {"csv", "table", "json", "report", "chart", "format", "parse", "sales",
+                           "number", "date", "merge", "clean"};
+    std::vector<std::string> docs;
+    SkillIndex ix;
+    for (std::size_t id = 0; id < 300; ++id) {
+        std::string d;
+        for (int w = 0; w < 5; ++w) d += std::string(vocab[rng() % 12]) + " ";
+        docs.push_back(d);
+        ix.add(id, d);
+    }
+    for (int q = 0; q < 200; ++q) {
+        std::string query;
+        for (int w = 0; w < 1 + static_cast<int>(rng() % 4); ++w) query += std::string(vocab[rng() % 12]) + " ";
+        std::size_t k = 1 + rng() % 20;
+        CHECK_EQ(ix.search(query, k), linear_search(docs, query, k));
+    }
+}
+
+TEST(index_timing_vs_linear_scan) {
+    std::mt19937 rng(2025);
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 400; ++i) vocab.push_back("w" + std::to_string(i));
+    const std::vector<std::string> queries{"w1 w2", "w10 w200", "w399 w5", "w77 w78", "w150 w3"};
+
+    std::printf("    [timing] avg ms per query (2-word queries)\n");
+    std::printf("    %8s %12s %12s %10s\n", "docs", "index", "linear", "speedup");
+    for (std::size_t n : {100u, 1000u, 5000u}) {
+        std::vector<std::string> docs;
+        SkillIndex ix;
+        for (std::size_t id = 0; id < n; ++id) {
+            std::string d;
+            for (int w = 0; w < 30; ++w) d += vocab[rng() % vocab.size()] + " ";
+            docs.push_back(d);
+            ix.add(id, d);
+        }
+        using clock = std::chrono::steady_clock;
+        const int reps = 20;
+        std::size_t sink = 0;
+        auto t0 = clock::now();
+        for (int r = 0; r < reps; ++r) for (const auto& q : queries) sink += ix.search(q, 5).size();
+        auto t1 = clock::now();
+        for (int r = 0; r < reps; ++r) for (const auto& q : queries) sink += linear_search(docs, q, 5).size();
+        auto t2 = clock::now();
+        const double runs = static_cast<double>(reps) * static_cast<double>(queries.size());
+        double ms_ix  = std::chrono::duration<double, std::milli>(t1 - t0).count() / runs;
+        double ms_lin = std::chrono::duration<double, std::milli>(t2 - t1).count() / runs;
+        std::printf("    %8zu %12.4f %12.4f %9.1fx\n", static_cast<std::size_t>(n), ms_ix, ms_lin, ms_lin / ms_ix);
+        CHECK(sink > 0);
+    }
+}
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
