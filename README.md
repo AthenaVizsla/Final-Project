@@ -183,7 +183,6 @@ Timings are printed by `test_final` in the default build (sanitizers on), so abs
 
 AVL costs a little on shuffled input (50,000 random inserts went from 6.2 ms to 11.6 ms and removes from 6.8 ms to 9.0 ms) because of the rotations and height updates.
 
-To reproduce the BST/AVL comparison, the build commands are in the comment at the top of `bench/avl_bench.cpp`.
 
 ## Security model
 
