@@ -2,24 +2,129 @@
 
 #include "memory/memory_index.h"
 
+#include <algorithm>
+#include <utility>
+
+
+int MemoryIndex::balance_of(const Node* n) {
+    return n == nullptr ? 0 : height_of(n->left) - height_of(n->right);
+}
+
+void MemoryIndex::update_height(Node* n) {
+    n->height = 1 + std::max(height_of(n->left), height_of(n->right));
+}
+
+MemoryIndex::Node* MemoryIndex::rotate_left(Node* x) {
+    Node* y = x->right;
+    x->right = y->left;
+    y->left = x;
+    update_height(x);
+    update_height(y);
+    return y;
+}
+
+MemoryIndex::Node* MemoryIndex::rotate_right(Node* y) {
+    Node* x = y->left;
+    y->left = x->right;
+    x->right = y;
+    update_height(y);
+    update_height(x);
+    return x;
+}
+
+
+MemoryIndex::Node* MemoryIndex::rebalance(Node* n) {
+    update_height(n);
+    const int bal = balance_of(n);
+
+    if (bal > 1) {                                  
+        if (balance_of(n->left) < 0) {               
+            n->left = rotate_left(n->left);
+        }
+        return rotate_right(n);                      
+    }
+    if (bal < -1) {                                 
+        if (balance_of(n->right) > 0) {              
+            n->right = rotate_right(n->right);
+        }
+        return rotate_left(n);                       
+    }
+    return n;                                        
+}
+
+
+MemoryIndex::Node* MemoryIndex::insert_node(Node* n, MemoryRecord& rec, bool* inserted) {
+    if (n == nullptr) {
+        Node* fresh = new Node;                      
+        fresh->rec = std::move(rec);
+        *inserted = true;
+        return fresh;
+    }
+    if (rec.id == n->rec.id) {
+        *inserted = false;                          
+        return n;
+    }
+    if (rec.id < n->rec.id){
+         n->left  = insert_node(n->left,  rec, inserted);
+    }
+    else{
+         n->right = insert_node(n->right, rec, inserted);
+    }                   
+    return *inserted ? rebalance(n) : n;
+}
+
+MemoryIndex::Node* MemoryIndex::remove_min(Node* n) {
+    if (n->left == nullptr) {
+        Node* right = n->right;
+        delete n;
+        return right;
+    }
+    n->left = remove_min(n->left);
+    return rebalance(n);
+}
+
+MemoryIndex::Node* MemoryIndex::remove_node(Node* n, std::uint64_t id, bool* removed) {
+    if (n == nullptr) return nullptr;                
+
+    if (id < n->rec.id) {
+        n->left = remove_node(n->left, id, removed);
+    } else if (id > n->rec.id) {
+        n->right = remove_node(n->right, id, removed);
+    } else {
+        *removed = true;
+        if (n->left == nullptr) {                    
+            Node* right = n->right;
+            delete n;
+            return right;
+        }
+        if (n->right == nullptr) {                   
+            Node* left = n->left;
+            delete n;
+            return left;
+        }
+
+        Node* succ = n->right;
+        while (succ->left != nullptr) succ = succ->left;
+        n->rec = std::move(succ->rec);
+        n->right = remove_min(n->right);
+    }
+    return *removed ? rebalance(n) : n;
+}
+
+
+
+
 MemoryIndex::~MemoryIndex() {
     clear();
 }
 
 bool MemoryIndex::insert(MemoryRecord rec) {
-    Node** link = &root_;
-    while (*link != nullptr){
-        Node* cur = *link;
-        if (rec.id == cur->rec.id){
-            return false;   // duplicate
-        }
-        link = (rec.id < cur->rec.id) ? &cur->left : &cur->right;
+    bool inserted = false;
+    root_ = insert_node(root_, rec, &inserted);
+    if (inserted){
+        ++count_;
     }
-    Node* node = new Node;
-    node->rec = std::move(rec);
-    *link = node;
-    ++count_;
-    return true;
+    return inserted;
 }
 
 const MemoryRecord* MemoryIndex::find(std::uint64_t id) const {
@@ -34,87 +139,46 @@ const MemoryRecord* MemoryIndex::find(std::uint64_t id) const {
 }
 
 bool MemoryIndex::remove(std::uint64_t id) {
-    Node** link = &root_;
-    while (*link != nullptr && (*link)->rec.id != id){
-        link = (id < (*link)->rec.id) ? &(*link)->left : &(*link)->right;
+    bool removed = false;
+    root_ = remove_node(root_, id, &removed);
+    if (removed){
+        --count_;
     }
-    if (*link == nullptr){
-        return false;       // not found
-    }
-
-    Node* victim = *link;
-    if (victim->left == nullptr){       // leaf or only a right child
-        *link = victim->right;
-        delete victim;
-    } else if (victim->right == nullptr){   //only a left child
-        *link = victim->left;
-        delete victim;
-    } else{
-        Node** succ_link = &victim->right;
-        while ((*succ_link)->left != nullptr){
-            succ_link = &(*succ_link)->left;
-        }
-        Node* succ = *succ_link;
-        *succ_link = succ->right;
-        victim->rec = std::move(succ->rec);
-        delete succ;
-    }
-    --count_;
-    return true;
+    return removed;
 }
 
 std::size_t MemoryIndex::size() const noexcept { return count_; }
 
 std::size_t MemoryIndex::height() const {
-    std::size_t best = 0;
-    std::vector<std::pair<const Node*, std::size_t>> stack;
-    if (root_ != nullptr){
-        stack.emplace_back(root_, 1);
-    }
-    while (!stack.empty()){
-        auto [node, depth] = stack.back();
-        stack.pop_back();
-        if (depth > best){
-            best = depth;
-        } if(node->left != nullptr){
-            stack.emplace_back(node->left, depth + 1);
-        } if(node->right != nullptr){
-            stack.emplace_back(node->right, depth + 1);
-        }
-    }
-    return best;
+    return static_cast<std::size_t>(height_of(root_));
 }
 
+void MemoryIndex::in_order(const Node* n,
+                           const std::function<void(const MemoryRecord&)>& fn) {
+    if (n == nullptr){
+        return;
+    } 
+    in_order(n->left, fn);
+    fn(n->rec);
+    in_order(n->right, fn);
+}
+
+
 void MemoryIndex::for_each_in_order(const std::function<void(const MemoryRecord&)>& fn) const {
-    std::vector<const Node*> stack;
-    const Node* cur = root_;
-    while (cur != nullptr || !stack.empty()){
-        while (cur != nullptr){
-            stack.push_back(cur);
-            cur = cur->left;
-        }
-        cur = stack.back();
-        stack.pop_back();
-        fn(cur->rec);
-        cur = cur->right;
-    }
+    in_order(root_, fn);
+}
+
+void MemoryIndex::destroy(Node* n) {
+    if (n == nullptr){
+        return;
+    } 
+    destroy(n->left);
+    destroy(n->right);
+    delete n;
 }
 
 void MemoryIndex::clear() {
-    std::vector<Node*> stack;
-    if(root_ != nullptr){
-        stack.push_back(root_);
-    }
-    while (!stack.empty()){
-        Node* n = stack.back();
-        stack.pop_back();
-        if (n->left != nullptr){
-            stack.push_back(n->left);
-        } if( n->right != nullptr){
-            stack.push_back(n->right);
-        }
-        delete n;
-    }
+    destroy(root_);
     root_ = nullptr;
     count_ = 0;
 }

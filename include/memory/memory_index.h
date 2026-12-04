@@ -75,11 +75,28 @@ private:
     // Clue: in the .cpp, a helper that RETURNS Node* must be written
     //   MemoryIndex::Node* MemoryIndex::remove_node(...)
     // (plain "Node*" there gives "'Node' does not name a type").
+
+    friend struct MemoryIndexTestAccess;   // lets the tests check the AVL invariants
+
     struct Node {
         MemoryRecord rec;
         Node*        left = nullptr;
         Node*        right = nullptr;
+        int          height = 1;
     };
+
+    static int   height_of(const Node* n) { return n == nullptr ? 0 : n->height; }
+    static int   balance_of(const Node* n);                  // height(left) - height(right)
+    static void  update_height(Node* n);
+    static Node* rotate_left(Node* x);                       // returns the new subtree root
+    static Node* rotate_right(Node* y);
+    static Node* rebalance(Node* n);                         // fixes n's height and balance
+    static Node* insert_node(Node* n, MemoryRecord& rec, bool* inserted);
+    static Node* remove_node(Node* n, std::uint64_t id, bool* removed);
+    static Node* remove_min(Node* n);                        // detaches the leftmost node of n
+    static void  destroy(Node* n);                           // post-order delete
+    static void  in_order(const Node* n,
+                          const std::function<void(const MemoryRecord&)>& fn);
 
     Node*       root_ = nullptr;
     std::size_t count_ = 0;

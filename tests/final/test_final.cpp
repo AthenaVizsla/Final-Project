@@ -47,6 +47,14 @@
 #include <algorithm>
 #include <random>
 
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <random>
+#include <stdexcept>
+
+
 // =========================================================================
 // Memory — 4 examples
 // =========================================================================
@@ -368,6 +376,12 @@ TEST(lru_matches_reference_model) {
 }
 
 // bst 
+
+static std::size_t avl_max_height(std::uint64_t n) {
+    double bound = 1.4405 * std::log2(static_cast<double>(n) + 2.0) - 0.3277;
+    return static_cast<std::size_t>(std::floor(bound + 1e-9));
+}
+
 TEST(bst_remove_leaf_one_child_and_root) {
     MemoryIndex t;
     for (std::uint64_t id : {50, 30, 70, 20, 40, 60, 80, 75}) REQUIRE(t.insert(MemoryRecord{id, "x"}));
@@ -411,7 +425,7 @@ TEST(bst_duplicate_rejected_and_height_by_hand) {
     CHECK_EQ(t.height(), std::size_t{2});     // root 2 with children 1 and 3
     t.insert(MemoryRecord{4, "c"});           // 3 -> 4 -> 5 becomes a right chain
     t.insert(MemoryRecord{5, "d"});
-    CHECK_EQ(t.height(), std::size_t{4});
+    CHECK_EQ(t.height(), std::size_t{3});
 }
 
 TEST(bst_sequential_vs_shuffled_height_and_random_ops) {
@@ -424,15 +438,15 @@ TEST(bst_sequential_vs_shuffled_height_and_random_ops) {
     std::shuffle(ids.begin(), ids.end(), rng);
     MemoryIndex shuf;
     for (std::uint64_t id : ids) shuf.insert(MemoryRecord{id, "x"});
-    CHECK_EQ(seq.height(), std::size_t{1000});
-    CHECK(shuf.height() < 60);
+    CHECK(seq.height() <= avl_max_height(n));         // a plain BST would give 1000
+    CHECK(shuf.height() <= avl_max_height(n));
     std::printf("    [height] n=%llu sequential: %zu, shuffled: %zu\n",
                 static_cast<unsigned long long>(n), seq.height(), shuf.height());
 
     // 5,000 sequential ids still work (find, remove, destructor).
     MemoryIndex big;
     for (std::uint64_t i = 1; i <= 5000; ++i) REQUIRE(big.insert(MemoryRecord{i, "x"}));
-    CHECK_EQ(big.height(), std::size_t{5000});
+    CHECK(big.height() <= avl_max_height(5000));       // a plain BST would give 5000
     CHECK(big.find(5000) != nullptr);
     CHECK(big.remove(1));
     CHECK(big.remove(2500));
@@ -928,5 +942,170 @@ TEST(index_timing_vs_linear_scan) {
         std::printf("    %8zu %12.4f %12.4f %9.1fx\n", static_cast<std::size_t>(n), ms_ix, ms_lin, ms_lin / ms_ix);
         CHECK(sink > 0);
     }
+}
+// Bounus AVL balancing
+
+static std::vector<std::uint64_t> ids_in_order(const MemoryIndex& t) {
+    std::vector<std::uint64_t> ids;
+    t.for_each_in_order([&](const MemoryRecord& r) { ids.push_back(r.id); });
+    return ids;
+}
+
+struct MemoryIndexTestAccess {
+    // Returns the subtree's height, or -1 if any invariant is broken.
+    static int check_node(const MemoryIndex::Node* n, std::uint64_t lo, std::uint64_t hi,
+                          bool has_lo, bool has_hi, std::size_t* count) {
+        if (n == nullptr) return 0;
+        if ((has_lo && n->rec.id <= lo) || (has_hi && n->rec.id >= hi)) return -1;
+        int lh = check_node(n->left, lo, n->rec.id, has_lo, true, count);
+        int rh = check_node(n->right, n->rec.id, hi, true, has_hi, count);
+        if (lh < 0 || rh < 0) return -1;
+        if (lh - rh > 1 || rh - lh > 1) return -1;                // unbalanced
+        int h = 1 + (lh > rh ? lh : rh);
+        if (n->height != h) return -1;                            // stale stored height
+        ++*count;
+        return h;
+    }
+    static bool is_valid_avl(const MemoryIndex& t) {
+        std::size_t count = 0;
+        int h = check_node(t.root_, 0, 0, false, false, &count);
+        return h >= 0 && count == t.size() && static_cast<std::size_t>(h) == t.height();
+    }
+};
+
+TEST(avl_four_rotation_cases_by_hand) {
+    // Each triple would be a height-3 chain or zig-zag in a plain BST.
+    const std::vector<std::vector<std::uint64_t>> cases{
+        {3, 2, 1},    // left-left   -> right rotation
+        {1, 2, 3},    // right-right -> left rotation
+        {3, 1, 2},    // left-right  -> double rotation
+        {1, 3, 2}};   // right-left  -> double rotation
+    for (const auto& order : cases) {
+        MemoryIndex t;
+        for (std::uint64_t id : order) REQUIRE(t.insert(MemoryRecord{id, "x"}));
+        CHECK_EQ(t.height(), std::size_t{2});
+        CHECK(MemoryIndexTestAccess::is_valid_avl(t));
+        CHECK_EQ(ids_in_order(t), (std::vector<std::uint64_t>{1, 2, 3}));
+        for (std::uint64_t id : {1, 2, 3}) CHECK(t.find(id) != nullptr);
+    }
+    // 1..7 sequentially gives a perfect tree of height 3.
+    MemoryIndex perfect;
+    for (std::uint64_t id = 1; id <= 7; ++id) perfect.insert(MemoryRecord{id, "x"});
+    CHECK_EQ(perfect.height(), std::size_t{3});
+}
+
+TEST(avl_remove_rebalances) {
+    // Perfect tree of 1..7; removing 7 and 6 leaves the right side too short.
+    MemoryIndex t;
+    for (std::uint64_t id = 1; id <= 7; ++id) t.insert(MemoryRecord{id, "x"});
+    CHECK(t.remove(7));
+    CHECK(t.remove(6));
+    CHECK(t.remove(5));
+    CHECK_EQ(ids_in_order(t), (std::vector<std::uint64_t>{1, 2, 3, 4}));
+    CHECK(t.height() <= avl_max_height(4));
+    CHECK(MemoryIndexTestAccess::is_valid_avl(t));
+    // Removing a node with two children whose successor has a right child.
+    MemoryIndex u;
+    for (std::uint64_t id : {10, 5, 20, 3, 7, 15, 25, 12, 17, 30}) u.insert(MemoryRecord{id, "x"});
+    CHECK(u.remove(10));
+    CHECK(u.remove(20));
+    CHECK_EQ(ids_in_order(u), (std::vector<std::uint64_t>{3, 5, 7, 12, 15, 17, 25, 30}));
+    for (std::uint64_t id : {3, 5, 7, 12, 15, 17, 25, 30}) CHECK(u.find(id) != nullptr);
+    CHECK(u.find(10) == nullptr);
+    CHECK(u.find(20) == nullptr);
+    CHECK(u.height() <= avl_max_height(8));
+    CHECK(MemoryIndexTestAccess::is_valid_avl(u));
+}
+
+TEST(avl_height_10000_sequential_and_after_random_removes) {
+    const std::uint64_t n = 10000;
+    MemoryIndex t;
+    for (std::uint64_t i = 1; i <= n; ++i) REQUIRE(t.insert(MemoryRecord{i, "x"}));
+    CHECK_EQ(t.size(), static_cast<std::size_t>(n));
+    CHECK(MemoryIndexTestAccess::is_valid_avl(t));
+    CHECK(t.height() <= 20);                              // spec example: <= 20 for 10,000
+    CHECK(t.height() <= avl_max_height(n));
+    std::printf("    [avl] 10,000 sequential inserts: height %zu (bound %zu)\n",
+                t.height(), avl_max_height(n));
+
+    // Remove 5,000 random ids; check the bound every 500 removals.
+    std::vector<std::uint64_t> ids(n);
+    for (std::uint64_t i = 0; i < n; ++i) ids[i] = i + 1;
+    std::mt19937 rng(8675309);
+    std::shuffle(ids.begin(), ids.end(), rng);
+    for (std::size_t i = 0; i < 5000; ++i) {
+        REQUIRE(t.remove(ids[i]));
+        if (i % 500 == 499) {
+            CHECK(t.height() <= avl_max_height(t.size()));
+            CHECK(MemoryIndexTestAccess::is_valid_avl(t));
+        }
+    }
+    CHECK_EQ(t.size(), std::size_t{5000});
+    CHECK(t.height() <= avl_max_height(5000));
+    std::printf("    [avl] after 5,000 random removes: height %zu (bound %zu)\n",
+                t.height(), avl_max_height(5000));
+    for (std::size_t i = 0; i < 5000; ++i) CHECK(t.find(ids[i]) == nullptr);
+    for (std::size_t i = 5000; i < n; ++i) CHECK(t.find(ids[i]) != nullptr);
+    std::vector<std::uint64_t> got = ids_in_order(t);
+    CHECK(std::is_sorted(got.begin(), got.end()));
+    CHECK_EQ(got.size(), std::size_t{5000});
+
+    // Worst case for an unbalanced tree: delete in ascending order until empty.
+    MemoryIndex q;
+    for (std::uint64_t i = 1; i <= 4000; ++i) q.insert(MemoryRecord{i, "x"});
+    for (std::uint64_t i = 1; i <= 4000; ++i) {
+        REQUIRE(q.remove(i));
+        if (i % 100 == 0) {
+            CHECK(q.height() <= avl_max_height(q.size()));
+            CHECK(MemoryIndexTestAccess::is_valid_avl(q));
+        }
+    }
+    CHECK_EQ(q.size(), std::size_t{0});
+    CHECK_EQ(q.height(), std::size_t{0});
+}
+
+TEST(avl_stays_balanced_after_every_random_operation) {
+    // 8,000 random inserts/removes; after EVERY one the height bound and the
+    // contents (against a plain vector<bool> model) are checked.
+    std::mt19937 rng(424242);
+    const std::uint64_t universe = 400;
+    MemoryIndex t;
+    std::vector<bool> present(universe, false);
+    std::size_t count = 0;
+    for (int step = 0; step < 8000; ++step) {
+        std::uint64_t id = rng() % universe;
+        if (rng() % 100 < 55) {
+            bool ok = t.insert(MemoryRecord{id, "x"});
+            CHECK_EQ(ok, !present[id]);
+            if (ok) ++count;
+            present[id] = true;
+        } else {
+            bool ok = t.remove(id);
+            CHECK_EQ(ok, static_cast<bool>(present[id]));
+            if (ok) --count;
+            present[id] = false;
+        }
+        REQUIRE(t.size() == count);
+        REQUIRE(t.height() <= avl_max_height(count));
+        REQUIRE(MemoryIndexTestAccess::is_valid_avl(t));       // full invariants after EVERY operation
+    }
+    std::vector<std::uint64_t> want;
+    for (std::uint64_t i = 0; i < universe; ++i) if (present[i]) want.push_back(i);
+    CHECK_EQ(ids_in_order(t), want);
+    for (std::uint64_t i = 0; i < universe; ++i) CHECK_EQ(t.find(i) != nullptr, static_cast<bool>(present[i]));
+}
+
+TEST(avl_large_sequential_find_is_fast) {
+    // 50,000 sequential ids: a plain BST would make 50,000 finds cost ~1.25 billion steps.
+    MemoryIndex t;
+    for (std::uint64_t i = 1; i <= 50000; ++i) t.insert(MemoryRecord{i, "x"});
+    CHECK(t.height() <= avl_max_height(50000));
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+    std::size_t found = 0;
+    for (std::uint64_t i = 1; i <= 50000; ++i) found += (t.find(i) != nullptr);
+    double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+    CHECK_EQ(found, std::size_t{50000});
+    CHECK(ms < 2000.0);
 }
 int main(int argc, char** argv) { return mt::run_all(argc, argv); }
